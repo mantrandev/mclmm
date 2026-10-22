@@ -42,6 +42,7 @@ NM_CACHE_FILE="$CACHE_DIR/node_modules.list"
 JSBUILD_CACHE_FILE="$CACHE_DIR/jsbuild.list"
 CACHE_TTL=${MCLMM_CACHE_TTL:-300}
 JS_ACTIVE_DAYS=${MCLMM_JS_ACTIVE_DAYS:-30}
+RUNTIME_UNUSED_DAYS=${MCLMM_RUNTIME_UNUSED_DAYS:-30}
 LAUNCHAGENTS_DIR="$HOME/Library/LaunchAgents"
 MCLMM_LOG_DIR="$HOME/Library/Logs/mclmm"
 PLIST_PREFIX="com.mclmm"
@@ -305,6 +306,15 @@ devicesupport_dirs() {
     "$HOME/Library/Developer/Xcode/tvOS DeviceSupport"
 }
 
+unused_runtime_ids() {
+  xcrun simctl runtime delete --notUsedSinceDays "$RUNTIME_UNUSED_DAYS" --dry-run 2>/dev/null \
+    | grep '^Would delete' | grep -oE '[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}'
+}
+
+runtime_field() {
+  print -r -- "$1" | plutil -extract "$2.$3" raw -o - - 2>/dev/null
+}
+
 find_project_deriveddata() {
   find "$HOME" \
     \( -path "$HOME/Library" -o -name node_modules -o -name .git -o -path "$HOME/.Trash" \) -prune \
@@ -369,7 +379,7 @@ trim_devicesupport() {
   local base=$1 keep=2 i=1 entry
   [[ -d $base ]] || return 0
   local -a entries
-  entries=("$base"/*(ND/Om))
+  entries=("$base"/*(ND/om))
   (( ${#entries} <= keep )) && return 0
   print "  ${C_DIM}${base:t}${C_RESET} — keeping ${keep} newest, removing $(( ${#entries} - keep ))"
   for entry in "${entries[@]}"; do
@@ -565,7 +575,7 @@ cmd_scan() {
   done
 
   print "\n${C_CYN}Xcode${C_RESET}"
-  for t in $(xcode_targets) $(devicesupport_dirs) "$HOME/Library/Developer/CoreSimulator/Devices"; do
+  for t in ${(f)"$(xcode_targets)"} ${(f)"$(devicesupport_dirs)"} "$HOME/Library/Developer/CoreSimulator/Devices"; do
     spin_start "Measuring ${t/#$HOME/~}…"
     kb=$(size_kb "$t"); spin_stop
     (( kb > 0 )) || continue
@@ -1041,8 +1051,9 @@ cmd_xcode() {
   local others=("$HOME/Library/Developer/Xcode/Archives"
                  "$HOME/Library/Developer/CoreSimulator/Caches"
                  "$HOME/Library/Developer/Xcode/Products")
-  local -a ds_dirs; ds_dirs=($(devicesupport_dirs))
+  local -a ds_dirs; ds_dirs=(${(f)"$(devicesupport_dirs)"})
   local sim_devices="$HOME/Library/Developer/CoreSimulator/Devices"
+  local -a runtime_ids
 
   local -a it_titles it_sizes it_kind it_ref
   add_item() { it_titles+=("$1"); it_sizes+=("$2"); it_kind+=("$3"); it_ref+=("$4"); }
@@ -1058,6 +1069,14 @@ cmd_xcode() {
       trimds)
         local -a ps; ps=("${(@P)it_ref[$1]}")
         local p; for p in "${ps[@]}"; do trim_devicesupport "$p"; done ;;
+      rtdel)
+        local -a ids; ids=("${(@P)it_ref[$1]}")
+        local id; for id in "${ids[@]}"; do
+          if (( DRY_RUN )); then print "  ${C_DIM}would run${C_RESET} xcrun simctl runtime delete $id"; continue; fi
+          DID_DELETE=1
+          if xcrun simctl runtime delete "$id" >/dev/null 2>&1; then print "  ${C_GRN}removed${C_RESET}  runtime $id"
+          else print "  ${C_RED}failed${C_RESET}   runtime $id"; fi
+        done ;;
       simdel)
         if (( DRY_RUN )); then print "  ${C_DIM}would run${C_RESET} xcrun simctl delete unavailable"
         else DID_DELETE=1; spin_start "Deleting unavailable simulators…"; xcrun simctl delete unavailable 2>/dev/null; spin_stop; print "  ${C_GRN}done${C_RESET}     removed unavailable simulators"; fi ;;
@@ -1075,6 +1094,17 @@ cmd_xcode() {
   fi
   sz=$(group_size others); (( sz > 0 )) && add_item "Archives, Products & sim caches" "$sz" emptylist others
   add_item "Trim DeviceSupport — keep 2 newest per platform" 0 trimds ds_dirs
+  runtime_ids=(${(f)"$(unused_runtime_ids)"})
+  if (( ${#runtime_ids} )); then
+    local rt_json rt_id rt_kb=0
+    local -a rt_names
+    rt_json=$(xcrun simctl runtime list -j 2>/dev/null)
+    for rt_id in "${runtime_ids[@]}"; do
+      (( rt_kb += ${$(runtime_field "$rt_json" "$rt_id" sizeBytes):-0} / 1024 ))
+      rt_names+=("${$(runtime_field "$rt_json" "$rt_id" runtimeIdentifier)##*.}")
+    done
+    add_item "Simulator runtimes unused ${RUNTIME_UNUSED_DAYS}+ days (${(j:, :)rt_names}) — re-download from Xcode" "$rt_kb" rtdel runtime_ids
+  fi
   add_item "Delete unavailable simulators" 0 simdel ""
   local sim_kb=0; [[ -d $sim_devices ]] && sim_kb=$(size_kb "$sim_devices")
   (( sim_kb > 0 )) && add_item "Erase ALL simulator content — keeps devices, wipes apps" "$sim_kb" simerase ""

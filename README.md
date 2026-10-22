@@ -47,7 +47,7 @@ identical to `mclmm scan`, `mclmm clean --dry-run`, `mclmm uninstall Slack`.
 |---|---|
 | `mclmm storage` | Disk usage + 12 biggest folders in `$HOME` |
 | `mclmm scan` | Read-only. Reclaimable space per category, nested paths de-duplicated |
-| `mclmm xcode` | Clear DerivedData, Archives, iOS/watchOS DeviceSupport, sim caches, unavailable simulators |
+| `mclmm xcode` | Clear DerivedData, Archives, iOS/watchOS DeviceSupport, sim caches, unavailable simulators, simulator runtimes unused for 30+ days (`MCLMM_RUNTIME_UNUSED_DAYS`) |
 | `mclmm cache` | Clear user caches, logs, package-manager caches (npm/npx/pnpm/bun/yarn/pip/expo), then Trash |
 | `mclmm js` | Pick project `node_modules` one directory at a time; clear JS build output (`.next`, `.expo`, `.turbo`, `.vite`) and JS toolchain caches |
 | `mclmm android` | Pick Unity projects to clear `Library`/`Temp`/`Logs`/`Build(s)` one at a time; clear Gradle `build`/`.gradle`/`.cxx`, stray `.apk`/`.aab`, Gradle & Unity caches, AVDs |
