@@ -33,7 +33,7 @@ Every subcommand is also callable as `mclmm-<subcommand>` (git-style argv[0] dis
 The `mclmm-` prefix avoids name collisions with other packages on `$PATH`.
 
 ```bash
-for s in storage scan xcode cache js android clean app-list uninstall; do
+for s in storage scan xcode cache tmp js android clean app-list uninstall; do
   ln -sf "$PWD/mclmm" "/usr/local/bin/mclmm-$s"
 done
 ```
@@ -46,9 +46,10 @@ identical to `mclmm scan`, `mclmm clean --dry-run`, `mclmm uninstall Slack`.
 | Command | What it does |
 |---|---|
 | `mclmm storage` | Disk usage + 12 biggest folders in `$HOME` |
-| `mclmm scan` | Read-only. Reclaimable space per category, nested paths de-duplicated |
-| `mclmm xcode` | Clear DerivedData, Archives, iOS/watchOS DeviceSupport, sim caches, unavailable simulators, simulator runtimes unused for 30+ days (`MCLMM_RUNTIME_UNUSED_DAYS`) |
+| `mclmm scan` | Reclaimable space per category, nested paths de-duplicated. Deletes nothing. Writes an HTML report and opens it when run in a terminal |
+| `mclmm xcode` | Pick DerivedData and `.build` per project (`ORPHAN` pre-selected, `ACTIVE` = written within 7 days, `MCLMM_BUILD_IDLE_DAYS`); clear Archives, Products, sim caches, excess DeviceSupport, unavailable simulators, simulator runtimes unused for 30+ days (`MCLMM_RUNTIME_UNUSED_DAYS`) |
 | `mclmm cache` | Clear user caches, logs, package-manager caches (npm/npx/pnpm/bun/yarn/pip/expo), then Trash |
+| `mclmm tmp` | Clear `/private/tmp` and `$TMPDIR` entries you own that have no file written in 3 days (`MCLMM_TMP_IDLE_DAYS`) and no open socket |
 | `mclmm js` | Pick project `node_modules` one directory at a time; clear JS build output (`.next`, `.expo`, `.turbo`, `.vite`) and JS toolchain caches |
 | `mclmm android` | Pick Unity projects to clear `Library`/`Temp`/`Logs`/`Build(s)` one at a time; clear Gradle `build`/`.gradle`/`.cxx`, stray `.apk`/`.aab`, Gradle & Unity caches, AVDs |
 | `mclmm clean` | `cache` + `xcode` — never touches `node_modules` |
@@ -65,7 +66,7 @@ identical to `mclmm scan`, `mclmm clean --dry-run`, `mclmm uninstall Slack`.
 
 Set up an unattended weekly cleanup with `mclmm schedule`. The menu walks through:
 
-1. **Task** — `clean` (default), `cache`, or `xcode`
+1. **Task** — `clean` (default), `cache`, `xcode`, or `tmp`
 2. **Frequency** — `weekly` (default) or `daily`
 3. **Day** (weekly only) — `Sun` (default) … `Sat`
 4. **Hour** — `0`–`23`, default `3`
@@ -88,6 +89,18 @@ mclmm schedule remove
 tail -f ~/Library/Logs/mclmm/clean.log
 ```
 
+## HTML report
+
+`mclmm scan` writes a self-contained HTML report to `~/.config/mclmm/reports/scan-<date>-<time>.html` and keeps the newest 20. `latest.html` points to the newest one. The browser opens only when `scan` runs in a terminal, so agents, pipes and launchd just get the path.
+
+The report splits what it found into three groups, each with the command to run:
+
+- **Clean now** — caches, idle temp files, orphaned build output.
+- **Review** — idle builds, simulators, Archives, JS projects.
+- **In use** — build output written in the last 7 days (`MCLMM_BUILD_IDLE_DAYS`).
+
+It needs no network and deletes nothing. Paths show `~` instead of your home folder, but project folder names are visible, so check a report before sharing it.
+
 ## Extra cache paths
 
 For CI/runner hosts whose build caches live outside the macOS defaults, add them once:
@@ -108,14 +121,20 @@ Globs are zsh-expanded at scan/clean time. `mclmm scan`, `mclmm cache`, and `mcl
 | `-y`, `--yes` | Skip confirmation prompts |
 | `--trash` | Move to `~/.Trash` instead of permanent delete |
 | `--system` | Also touch `/Library/Caches` (prompts for sudo) |
+| `--no-report` | `scan`: do not write the HTML report |
+| `--no-open` | `scan`: write the HTML report but do not open it |
 | `-h`, `--help` | Help |
 
 ## Safety
 
-- **Read-only by default for `scan`/`storage`.**
+- **`scan`/`storage` never delete anything.** `scan` only writes its report (see below).
 - Every destructive command shows total size and asks before deleting; combine with `--dry-run` first.
 - `--trash` makes deletions recoverable from Finder.
 - System caches require explicit `--system` + sudo; never touched otherwise.
+- `xcode` and `android` skip cleanup while `xcodebuild`, `swift-build`, `swift-frontend` or a Gradle wrapper build is running. Xcode quits only after you select something to remove.
+- With `-y` or from a schedule, `xcode` removes only `ORPHAN` and idle build output, and never touches Archives or simulator content.
+- `~/.cache/codex-runtimes` and `~/Library/Caches/org.swift.swiftpm` are always kept.
+- The build scan skips `.claude/worktrees`, so `.build` folders inside agent worktrees are not listed. `scan` lists those worktree folders but never cleans them, because they can hold uncommitted work.
 
 ## Releasing
 

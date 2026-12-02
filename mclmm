@@ -31,24 +31,31 @@ USE_TRASH=0
 DO_SYSTEM=0
 USE_CACHE=1
 DID_DELETE=0
+XCODE_QUIT=0
+REPORT=1
+REPORT_OPEN=1
+REPORT_KEEP=20
 
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mclmm"
 CONFIG_PATHS_FILE="$CONFIG_DIR/paths.conf"
 CACHE_DIR="$CONFIG_DIR/cache"
+REPORT_DIR="$CONFIG_DIR/reports"
 SIZE_CACHE_FILE="$CACHE_DIR/sizes.tsv"
-DD_CACHE_FILE="$CACHE_DIR/deriveddata.list"
 BUILD_CACHE_FILE="$CACHE_DIR/build.list"
 NM_CACHE_FILE="$CACHE_DIR/node_modules.list"
 JSBUILD_CACHE_FILE="$CACHE_DIR/jsbuild.list"
 CACHE_TTL=${MCLMM_CACHE_TTL:-300}
 JS_ACTIVE_DAYS=${MCLMM_JS_ACTIVE_DAYS:-30}
 RUNTIME_UNUSED_DAYS=${MCLMM_RUNTIME_UNUSED_DAYS:-30}
+BUILD_IDLE_DAYS=${MCLMM_BUILD_IDLE_DAYS:-7}
+TMP_IDLE_DAYS=${MCLMM_TMP_IDLE_DAYS:-3}
 LAUNCHAGENTS_DIR="$HOME/Library/LaunchAgents"
 MCLMM_LOG_DIR="$HOME/Library/Logs/mclmm"
 PLIST_PREFIX="com.mclmm"
 
 PROTECTED_PATHS=(
   "$HOME/Library/Caches/org.swift.swiftpm"
+  "$HOME/.cache/codex-runtimes"
 )
 
 if [[ -t 1 ]]; then
@@ -123,7 +130,7 @@ size_cache_put() {
 }
 
 cache_invalidate() {
-  rm -f "$SIZE_CACHE_FILE" "$DD_CACHE_FILE" "$BUILD_CACHE_FILE" \
+  rm -f "$SIZE_CACHE_FILE" "$BUILD_CACHE_FILE" \
         "$NM_CACHE_FILE" "$JSBUILD_CACHE_FILE" 2>/dev/null
 }
 
@@ -190,6 +197,16 @@ path_mtime() {
   print -- "${m:-0}"
 }
 
+cleanable_kb() {
+  local p=$1 r s
+  s=$(size_kb "$p")
+  for r in "${PROTECTED_PATHS[@]}"; do
+    [[ "$r/" == "$p/"* && $r != $p ]] && (( s -= $(size_kb "$r") ))
+  done
+  (( s < 0 )) && s=0
+  print -- "$s"
+}
+
 reclaimable_kb() {
   local total=0 p s r skip
   local -a counted
@@ -200,7 +217,7 @@ reclaimable_kb() {
       [[ "$p/" == "$r/"* ]] && { skip=1; break; }
     done
     (( skip )) && continue
-    s=$(size_kb "$p")
+    s=$(cleanable_kb "$p")
     counted+=("$p")
     (( total += s ))
   done
@@ -277,26 +294,22 @@ report_line() {
 
 # ---------------------------------------------------------------------------
 
+data_volume() {
+  [[ -d /System/Volumes/Data ]] && print /System/Volumes/Data || print /
+}
+
 cmd_storage() {
   print "${C_BOLD}Disk${C_RESET}"
-  df -H / | awk 'NR==1{printf "  %-18s %6s %6s %6s %8s %s\n",$1,$2,$3,$4,$5,$9} NR==2{printf "  %-18s %6s %6s %6s %8s %s\n",$1,$2,$3,$4,$5,$9}'
+  df -H "$(data_volume)" | awk 'NR==1{printf "  %-18s %6s %6s %6s %8s %s\n",$1,$2,$3,$4,$5,$9} NR==2{printf "  %-18s %6s %6s %6s %8s %s\n",$1,$2,$3,$4,$5,$9}'
   print ""
   print "${C_BOLD}Largest folders in $HOME${C_RESET} ${C_DIM}(top 12)${C_RESET}"
   local du_out
   spin_start "Measuring home folders…"
-  du_out=$(du -sk "$HOME"/*(DN) 2>/dev/null | sort -rn | head -12)
+  du_out=$(du -skx "$HOME"/*(DN) 2>/dev/null | sort -rn | head -12)
   spin_stop
   print -r -- "$du_out" | while read -r kb path; do
     report_line "${path/#$HOME/~}" "$kb"
   done
-}
-
-xcode_targets() {
-  print -l \
-    "$HOME/Library/Developer/Xcode/DerivedData" \
-    "$HOME/Library/Developer/Xcode/Archives" \
-    "$HOME/Library/Developer/CoreSimulator/Caches" \
-    "$HOME/Library/Developer/Xcode/Products"
 }
 
 devicesupport_dirs() {
@@ -315,16 +328,15 @@ runtime_field() {
   print -r -- "$1" | plutil -extract "$2.$3" raw -o - - 2>/dev/null
 }
 
-find_project_deriveddata() {
+find_project_builds() {
   find "$HOME" \
-    \( -path "$HOME/Library" -o -name node_modules -o -name .git -o -path "$HOME/.Trash" \) -prune \
-    -o -type d -name DerivedData -print 2>/dev/null
-}
-
-find_project_build() {
-  find "$HOME" \
-    \( -path "$HOME/Library" -o -name node_modules -o -name .git -o -path "$HOME/.Trash" \) -prune \
-    -o -type d -name .build -prune -print 2>/dev/null
+    -path '*/.claude/worktrees' -prune -print \
+    -o \( -path "$HOME/Library" -o -path "$HOME/.Trash" -o -path "$HOME/.claude*" -o -path "$HOME/.codex*" \
+       -o -path "$HOME/Pictures" -o -path "$HOME/Music" -o -path "$HOME/Movies" \
+       -o -name node_modules -o -name .git -o -name .cache -o -name .cargo -o -name .rustup \
+       -o -name .nvm -o -name .npm -o -name .gradle -o -name .local -o -name .android \
+       -o -name .vscode -o -name .nuget -o -name .gemini -o -name Pods \) -prune \
+    -o -type d \( -name DerivedData -o -name .build \) -prune -print 2>/dev/null
 }
 
 js_roots() {
@@ -375,15 +387,29 @@ js_cache_targets() {
     "$HOME/Library/Caches/Yarn"
 }
 
-trim_devicesupport() {
-  local base=$1 keep=2 i=1 entry
+devicesupport_excess() {
+  local base=$1 keep=2
   [[ -d $base ]] || return 0
   local -a entries
   entries=("$base"/*(ND/om))
-  (( ${#entries} <= keep )) && return 0
-  print "  ${C_DIM}${base:t}${C_RESET} — keeping ${keep} newest, removing $(( ${#entries} - keep ))"
-  for entry in "${entries[@]}"; do
-    (( i++ > keep )) && remove_path "$entry"
+  (( ${#entries} > keep )) && print -l -- "${entries[@]:$keep}"
+}
+
+devicesupport_excess_all() {
+  local base
+  for base in ${(f)"$(devicesupport_dirs)"}; do
+    devicesupport_excess "$base"
+  done
+}
+
+trim_devicesupport() {
+  local base=$1 entry
+  local -a excess
+  excess=(${(f)"$(devicesupport_excess "$base")"})
+  (( ${#excess} )) || return 0
+  print "  ${C_DIM}${base:t}${C_RESET} — keeping 2 newest, removing ${#excess}"
+  for entry in "${excess[@]}"; do
+    remove_path "$entry"
   done
 }
 
@@ -398,6 +424,97 @@ extra_cache_targets() {
       print -- "$entry"
     done
   done < "$CONFIG_PATHS_FILE"
+}
+
+find_idle_tmp() {
+  local root=${1%/} minutes=$(( TMP_IDLE_DAYS * 1440 )) name e
+  [[ -d $root ]] || return 0
+  local -A busy
+  for name in ${(f)"$(find "$root" -mindepth 1 \( -mmin -$minutes -o -type s \) -print 2>/dev/null \
+      | awk -v r="$root/" '{s=substr($0,length(r)+1); sub(/\/.*/,"",s); print s}' | sort -u)"}; do
+    busy[$name]=1
+  done
+  for e in "$root"/*(NU); do
+    name=${e:t}
+    [[ $name == claude-$UID ]] && { find_idle_tmp "$e"; continue; }
+    (( ${+busy[$name]} )) && continue
+    [[ $name == com.apple.* || $name == TemporaryItems || -e "$e/TemporaryItems" ]] && continue
+    [[ $PWD == "$e" || $PWD == "$e"/* ]] && continue
+    print -r -- "$e"
+  done
+}
+
+user_tmp_dir() {
+  print -r -- "${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}"
+}
+
+sizes_of() {
+  (( $# )) || return 0
+  print -rN -- "$@" | xargs -0 du -sk 2>/dev/null
+}
+
+total_kb_of() {
+  sizes_of "$@" | awk '{t+=$1} END{print t+0}'
+}
+
+remove_tmp_entries() {
+  (( $# )) || return 0
+  local p kb entry left=0
+  if (( DRY_RUN )); then
+    sizes_of "$@" | sort -nr | head -20 | while IFS=$'\t' read -r kb entry; do
+      print "  ${C_DIM}would remove${C_RESET} ${entry} ${C_DIM}($(human $kb))${C_RESET}"
+    done
+    (( $# > 20 )) && print "  ${C_DIM}…and $(( $# - 20 )) smaller items${C_RESET}"
+    return 0
+  fi
+  if (( USE_TRASH )); then
+    for p in "$@"; do remove_path "$p"; done
+    return 0
+  fi
+  DID_DELETE=1
+  spin_start "Removing $# items…"
+  print -rN -- "$@" | xargs -0 rm -rf 2>/dev/null
+  spin_stop
+  for p in "$@"; do
+    [[ -e $p || -L $p ]] && (( left++ ))
+  done
+  print "  ${C_GRN}removed${C_RESET}  $(( $# - left )) items"
+  (( left )) && print "  ${C_RED}failed${C_RESET}   $left items"
+  return 0
+}
+
+cmd_tmp() {
+  print "${C_BOLD}Temporary files${C_RESET} ${C_DIM}(untouched for ${TMP_IDLE_DAYS}+ days, no open sockets)${C_RESET}"
+  local user_tmp sz
+  local -a system_idle user_idle it_titles it_sizes it_ref
+  user_tmp=$(user_tmp_dir)
+  spin_start "Scanning temporary files…"
+  system_idle=(${(f)"$(find_idle_tmp /private/tmp)"})
+  user_idle=(${(f)"$(find_idle_tmp "$user_tmp")"})
+  if (( ${#system_idle} )); then
+    sz=$(total_kb_of "${system_idle[@]}")
+    it_titles+=("/private/tmp (${#system_idle} items) — agent builds & scratch"); it_sizes+=("$sz"); it_ref+=(system_idle)
+  fi
+  if (( ${#user_idle} )); then
+    sz=$(total_kb_of "${user_idle[@]}")
+    it_titles+=("\$TMPDIR (${#user_idle} items) — tool temp files"); it_sizes+=("$sz"); it_ref+=(user_idle)
+  fi
+  spin_stop
+
+  (( ${#it_titles} )) || { print "${C_DIM}No idle temporary files found.${C_RESET}"; return 0; }
+
+  MENU_TITLES=("${it_titles[@]}"); MENU_SIZES=("${it_sizes[@]}")
+  menu_run "Temporary files" || return 0
+  local gi any=0
+  local -a ps
+  for (( gi=1; gi<=${#it_titles}; gi++ )); do
+    (( MENU_PICK[gi] )) || continue
+    any=1
+    print "${C_BOLD}→ ${it_titles[gi]%% —*}${C_RESET}"
+    ps=("${(@P)it_ref[gi]}")
+    remove_tmp_entries "${ps[@]}"
+  done
+  (( any )) || print "${C_DIM}Nothing selected.${C_RESET}"
 }
 
 cache_targets() {
@@ -427,7 +544,7 @@ pick_multi() {
   (( n_items )) || return 1
   local i cursor=1 top=1 cols rows view label_width
 
-  for (( i=1; i<=n_items; i++ )); do PK_SEL[i]=0; done
+  for (( i=1; i<=n_items; i++ )); do PK_SEL[i]=${PK_PRESEL[i]:-0}; done
 
   local saved_stty
   saved_stty=$(stty -g 2>/dev/null)
@@ -536,6 +653,38 @@ pick_multi() {
 # Drive a checkbox menu from MENU_TITLES / MENU_SIZES; result in MENU_PICK (1/0).
 # Non-interactive or -y selects everything. Returns 1 if there are no items or
 # the user cancels.
+unattended() {
+  ! [[ -t 0 && -t 1 ]] || (( ASSUME_YES ))
+}
+
+active_builds() {
+  {
+    pgrep -lx 'xcodebuild|swift-build|swift-test|swift-run|swift-package|swift-frontend' 2>/dev/null | awk '{print $2}'
+    pgrep -f 'org.gradle.wrapper.GradleWrapperMain' >/dev/null 2>&1 && print gradle
+  } | sort -u | paste -sd, -
+}
+
+build_guard() {
+  local running
+  running=$(active_builds)
+  [[ -n $running ]] || return 0
+  print "${C_YEL}Build running (${running}) — $1 skipped. Re-run when it finishes.${C_RESET}"
+  (( DRY_RUN ))
+}
+
+quit_xcode() {
+  (( XCODE_QUIT )) && return 0
+  XCODE_QUIT=1
+  pgrep -x Xcode >/dev/null 2>&1 || return 0
+  if (( DRY_RUN )); then
+    print "  ${C_DIM}would quit${C_RESET} Xcode"
+    return 0
+  fi
+  print "${C_YEL}Xcode is running — quitting before cleanup.${C_RESET}"
+  osascript -e 'tell application "Xcode" to quit' 2>/dev/null
+  sleep 2
+}
+
 menu_run() {
   local title=$1 i
   (( ${#MENU_TITLES} )) || return 1
@@ -550,42 +699,327 @@ menu_run() {
   return 0
 }
 
+html_escape() {
+  local s=$1
+  s=${s//\&/\&amp;}
+  s=${s//</\&lt;}
+  s=${s//>/\&gt;}
+  s=${s//\"/\&quot;}
+  s=${s//\'/\&#39;}
+  print -rn -- "$s"
+}
+
+pct_of() {
+  local tenths=0
+  (( $2 > 0 )) && tenths=$(( $1 * 1000 / $2 ))
+  print -rn -- "$(( tenths / 10 )).$(( tenths % 10 ))%"
+}
+
+agent_worktree_roots() {
+  print -l -- ${(M)build_found:#*/.claude/worktrees} "$HOME/.paseo/worktrees" "$HOME/orca/workspaces"
+}
+
+report_css() {
+  cat <<'EOF'
+:root{--paper:#EDF0F4;--grid:#C9D2DC;--ink:#1B2A41;--ink-soft:#4A5A6E;--rust:#C1440E;--rust-soft:#FBE9E0;--white:#FFF;--mut:#E7EAEF;--panel:#F4F6F8;--steel:#9AA6B4;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--paper);background-image:linear-gradient(var(--grid) 1px,transparent 1px),linear-gradient(90deg,var(--grid) 1px,transparent 1px);background-size:24px 24px;color:var(--ink);font:13px/1.55 var(--mono)}
+.sheet{background:var(--white);border:3px double var(--ink);padding:22px;min-width:0}
+h1{margin:0 0 4px;font-size:22px;line-height:1.3}
+h2{margin:30px 0 10px;padding-bottom:5px;border-bottom:1px solid var(--ink);font-size:13px;letter-spacing:.08em;text-transform:uppercase}
+.sub{color:var(--ink-soft)}
+.meta{display:flex;flex-wrap:wrap;gap:4px 20px;margin-top:12px;padding-top:8px;border-top:1px dashed var(--steel);color:var(--ink-soft);font-size:11.5px}
+.meta b{color:var(--ink);letter-spacing:.05em}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:18px}
+.tile{border:1px solid var(--ink);background:var(--panel);padding:12px}
+.tile.hot{border-color:var(--rust);background:var(--rust-soft)}
+.tile .k{display:block;font-size:10.5px;letter-spacing:.09em;color:var(--ink-soft)}
+.tile .v{display:block;margin:3px 0;font-size:22px;font-weight:700}
+.tile.hot .v{color:var(--rust)}
+.tile .u{font-size:11.5px;color:var(--ink-soft)}
+.split{display:flex;height:14px;margin-top:10px;border:1px solid var(--ink);background:var(--mut)}
+.split i{display:block}
+.split .clean{background:var(--rust)}
+.split .review{background:var(--steel)}
+.split .keep{background:var(--ink)}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th,td{padding:7px 10px;border-bottom:1px solid var(--grid);text-align:left;vertical-align:top}
+th{background:var(--mut);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
+th button{all:unset;cursor:pointer}
+th button:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid var(--rust);outline-offset:1px}
+td.num,th.num{text-align:right;white-space:nowrap}
+td.path{word-break:break-all;min-width:260px}
+code{font-family:var(--mono)}
+.chip{display:inline-block;padding:0 6px;border:1px solid var(--steel);font-size:10.5px;white-space:nowrap}
+.chip.clean{border-color:var(--rust);background:var(--rust-soft);color:var(--rust)}
+.chip.keep{border-color:var(--ink);background:var(--ink);color:var(--white)}
+.note{margin-left:6px;color:var(--ink-soft);font-size:11px}
+.bar{margin-bottom:10px}
+.bar .lbl{display:flex;justify-content:space-between;gap:12px;margin-bottom:3px;font-size:11.5px}
+.bar .val{font-weight:700;white-space:nowrap}
+.bar .track{height:11px;border:1px solid var(--grid);background:var(--mut)}
+.bar .fill{height:100%;background:var(--ink)}
+.tools{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+input[type=search]{flex:1 1 240px;min-width:0;padding:6px 9px;border:1px solid var(--ink);background:var(--white);color:var(--ink);font:12px var(--mono)}
+button.btn{padding:5px 9px;border:1px solid var(--ink);background:var(--white);color:var(--ink);font:11.5px var(--mono);cursor:pointer;white-space:nowrap}
+button.btn:hover{box-shadow:3px 3px 0 var(--ink);transform:translateY(-2px)}
+button.btn[aria-pressed=true]{background:var(--ink);color:var(--white)}
+.hint{margin:0 0 10px;color:var(--ink-soft);font-size:11.5px}
+.foot{margin-top:26px;padding-top:9px;border-top:1px dashed var(--steel);color:var(--ink-soft);font-size:11px}
+tr[hidden]{display:none}
+@media(max-width:640px){body{padding:8px}.sheet{padding:14px}h1{font-size:18px}}
+EOF
+}
+
+report_js() {
+  cat <<'EOF'
+(function(){
+  var rows=[].slice.call(document.querySelectorAll('#items tbody tr'));
+  var search=document.getElementById('filter');
+  var count=document.getElementById('shown');
+  var tiers=[].slice.call(document.querySelectorAll('[data-tier-filter]'));
+  var tier='all';
+  function apply(){
+    var q=search.value.toLowerCase(),n=0;
+    rows.forEach(function(r){
+      var on=(tier==='all'||r.dataset.tier===tier)&&r.textContent.toLowerCase().indexOf(q)!==-1;
+      r.hidden=!on;if(on)n++;
+    });
+    count.textContent=n+' of '+rows.length+' items';
+  }
+  search.addEventListener('input',apply);
+  tiers.forEach(function(b){
+    b.addEventListener('click',function(){
+      tier=b.dataset.tierFilter;
+      tiers.forEach(function(x){x.setAttribute('aria-pressed',String(x===b))});
+      apply();
+    });
+  });
+  var dir={};
+  [].slice.call(document.querySelectorAll('[data-sort]')).forEach(function(b){
+    b.addEventListener('click',function(){
+      var key=b.dataset.sort,body=document.querySelector('#items tbody');
+      dir[key]=dir[key]===1?-1:1;
+      rows.sort(function(x,y){
+        if(key==='kb')return (Number(x.dataset.kb)-Number(y.dataset.kb))*dir[key];
+        return x.dataset.path.localeCompare(y.dataset.path)*dir[key];
+      });
+      rows.forEach(function(r){body.appendChild(r)});
+    });
+  });
+  function legacyCopy(text){
+    var t=document.createElement('textarea');
+    t.value=text;document.body.appendChild(t);t.select();
+    try{document.execCommand('copy')}finally{document.body.removeChild(t)}
+  }
+  [].slice.call(document.querySelectorAll('[data-copy]')).forEach(function(b){
+    b.addEventListener('click',function(){
+      var text=b.dataset.copy,label=b.textContent;
+      function done(){b.textContent='Copied';setTimeout(function(){b.textContent=label},1200)}
+      if(navigator.clipboard&&navigator.clipboard.writeText){
+        navigator.clipboard.writeText(text).then(done,function(){legacyCopy(text);done()});
+      }else{legacyCopy(text);done()}
+    });
+  });
+  apply();
+})();
+EOF
+}
+
+report_size() {
+  (( $1 > 0 )) && html_escape "$(human $1)" || print -rn -- "&mdash;"
+}
+
+tier_label() {
+  case $1 in
+    clean) print -rn -- "Clean now" ;;
+    review) print -rn -- "Review" ;;
+    keep) print -rn -- "In use" ;;
+  esac
+}
+
+render_report() {
+  local -a disk rows meta
+  local -A section_kb clean_by_cmd review_by_cmd
+  local line kb p tier section cmd note label root esc
+  disk=($(df -H "$(data_volume)" 2>/dev/null | awk 'NR==2{print $2,$3,$4,$5}'))
+  rows=(${(f)"$(for p in "${counted[@]}"; do print -r -- "${counted_kb[$p]}"$'\t'"$p"; done | sort -t$'\t' -k1,1nr)"})
+  rows=(${rows:#0$'\t'*})
+  for line in "${rows[@]}"; do
+    kb=${line%%$'\t'*}; p=${line#*$'\t'}
+    meta=("${(@s:|:)counted_meta[$p]}")
+    (( section_kb[${meta[2]}] += kb ))
+    [[ ${meta[1]} == clean ]] && (( clean_by_cmd[${meta[3]}] += kb ))
+    [[ ${meta[1]} == review ]] && (( review_by_cmd[${meta[3]}] += kb ))
+  done
+
+  print -r -- '<!doctype html>'
+  print -r -- '<html lang="en"><head><meta charset="utf-8">'
+  print -r -- '<meta name="viewport" content="width=device-width,initial-scale=1">'
+  print -r -- "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:\">"
+  print -r -- "<title>mclmm report $(date '+%Y-%m-%d %H:%M')</title>"
+  print -r -- "<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23EDF0F4'/%3E%3Crect x='12' y='8' width='40' height='48' fill='none' stroke='%231B2A41' stroke-width='5'/%3E%3Cpath d='M22 46V36M32 46V26M42 46V18' stroke='%23C1440E' stroke-width='5'/%3E%3C/svg%3E\">"
+  print -r -- '<style>'
+  report_css
+  print -r -- '</style></head><body><div class="sheet">'
+
+  print -r -- "<h1>You can free $(html_escape "$(human $tier_clean)") now</h1>"
+  print -r -- "<div class=\"sub\">Disk is ${disk[4]:-?} full, with ${disk[3]:-?} free. Another $(html_escape "$(human $tier_review)") needs review, and $(html_escape "$(human $tier_keep)") is in use.</div>"
+  print -r -- "<div class=\"meta\"><span><b>SCANNED</b> $(date '+%Y-%m-%d %H:%M')</span><span><b>VERSION</b> mclmm v$(html_escape "$VERSION")</span><span><b>DURATION</b> $(( SECONDS - scan_start ))s</span><span><b>TOTAL FOUND</b> $(html_escape "$(human $grand)")</span></div>"
+
+  print -r -- '<div class="tiles">'
+  print -r -- "<div class=\"tile\"><span class=\"k\">DISK USED</span><span class=\"v\">${disk[4]:-?}</span><span class=\"u\">${disk[2]:-?} of ${disk[1]:-?}, ${disk[3]:-?} free</span></div>"
+  print -r -- "<div class=\"tile hot\"><span class=\"k\">CLEAN NOW</span><span class=\"v\">$(html_escape "$(human $tier_clean)")</span><span class=\"u\">Caches, idle temp files, orphaned builds</span></div>"
+  print -r -- "<div class=\"tile\"><span class=\"k\">REVIEW</span><span class=\"v\">$(html_escape "$(human $tier_review)")</span><span class=\"u\">Idle builds, simulators, Archives, JS</span></div>"
+  print -r -- "<div class=\"tile\"><span class=\"k\">IN USE</span><span class=\"v\">$(html_escape "$(human $tier_keep)")</span><span class=\"u\">Builds written in the last ${BUILD_IDLE_DAYS} days</span></div>"
+  print -r -- '</div>'
+  print -r -- "<div class=\"split\" role=\"img\" aria-label=\"Share of found space: clean now $(pct_of $tier_clean $grand), review $(pct_of $tier_review $grand), in use $(pct_of $tier_keep $grand)\"><i class=\"clean\" style=\"width:$(pct_of $tier_clean $grand)\"></i><i class=\"review\" style=\"width:$(pct_of $tier_review $grand)\"></i><i class=\"keep\" style=\"width:$(pct_of $tier_keep $grand)\"></i></div>"
+
+  print -r -- '<h2>What to run</h2>'
+  if (( ${#clean_by_cmd} + ${#review_by_cmd} )); then
+    print -r -- '<p class="hint">Each command shows what it will remove and asks first. This report never deletes anything.</p>'
+    print -r -- '<div class="scroll"><table><thead><tr><th>Command</th><th class="num">Clean now</th><th class="num">Review</th><th></th></tr></thead><tbody>'
+    for cmd in ${(f)"$(for cmd in ${(k)clean_by_cmd} ${(k)review_by_cmd}; do print -r -- "${clean_by_cmd[$cmd]:-0}"$'\t'"$cmd"; done | sort -t$'\t' -k1,1nr -k2,2 -u | cut -f2 | awk '!seen[$0]++')"}; do
+      esc=$(html_escape "$cmd")
+      print -r -- "<tr><td><code>$esc</code></td><td class=\"num\">$(report_size ${clean_by_cmd[$cmd]:-0})</td><td class=\"num\">$(report_size ${review_by_cmd[$cmd]:-0})</td><td class=\"num\"><button class=\"btn\" type=\"button\" data-copy=\"$esc\">Copy</button></td></tr>"
+    done
+    print -r -- '</tbody></table></div>'
+  else
+    print -r -- '<p class="hint">Nothing to clean right now.</p>'
+  fi
+
+  print -r -- '<h2>Where the space is</h2>'
+  for line in ${(f)"$(for section in ${(k)section_kb}; do print -r -- "${section_kb[$section]}"$'\t'"$section"; done | sort -t$'\t' -k1,1nr)"}; do
+    kb=${line%%$'\t'*}; section=${line#*$'\t'}
+    print -r -- "<div class=\"bar\"><div class=\"lbl\"><span>$(html_escape "$section")</span><span class=\"val\">$(html_escape "$(human $kb)") &middot; $(pct_of $kb $grand)</span></div><div class=\"track\"><div class=\"fill\" style=\"width:$(pct_of $kb $grand)\"></div></div></div>"
+  done
+
+  print -r -- '<h2>All items</h2>'
+  print -r -- '<div class="tools"><input id="filter" type="search" placeholder="Filter by path or category" aria-label="Filter items">'
+  print -r -- '<button class="btn" type="button" data-tier-filter="all" aria-pressed="true">All</button><button class="btn" type="button" data-tier-filter="clean" aria-pressed="false">Clean now</button><button class="btn" type="button" data-tier-filter="review" aria-pressed="false">Review</button><button class="btn" type="button" data-tier-filter="keep" aria-pressed="false">In use</button></div>'
+  print -r -- '<p class="hint" id="shown" aria-live="polite"></p>'
+  print -r -- '<div class="scroll"><table id="items"><thead><tr><th><button type="button" data-sort="path">Path</button></th><th>Category</th><th>Status</th><th class="num"><button type="button" data-sort="kb">Size</button></th></tr></thead><tbody>'
+  for line in "${rows[@]}"; do
+    kb=${line%%$'\t'*}; p=${line#*$'\t'}
+    meta=("${(@s:|:)counted_meta[$p]}")
+    tier=${meta[1]}; section=${meta[2]}; note=${meta[4]}
+    label="${p/#$HOME/~}"
+    esc=$(html_escape "$label")
+    print -r -- "<tr data-tier=\"$tier\" data-kb=\"$kb\" data-path=\"$esc\"><td class=\"path\">$esc${note:+<span class=\"note\">$(html_escape "$note")</span>}</td><td>$(html_escape "$section")</td><td><span class=\"chip $tier\">$(tier_label $tier)</span></td><td class=\"num\">$(html_escape "$(human $kb)")</td></tr>"
+  done
+  print -r -- '</tbody></table></div>'
+
+  local -a wt_rows wt_entries
+  for root in ${(f)"$(agent_worktree_roots)"}; do
+    wt_entries=("$root"/*(N/))
+    (( ${#wt_entries} )) || continue
+    label="${root/#$HOME/~}"
+    wt_rows+=("<tr><td class=\"path\">$(html_escape "$label")</td><td class=\"num\">${#wt_entries}</td><td class=\"num\">$(date -r "$(path_mtime "$root")" '+%Y-%m-%d')</td></tr>")
+  done
+  if (( ${#wt_rows} )); then
+    print -r -- '<h2>Agent worktrees</h2>'
+    print -r -- '<p class="hint">Not counted above and never cleaned by mclmm, because they can hold uncommitted work. Size is not measured because it is slow. Check them with <code>git worktree list</code>, then remove the ones you no longer need with <code>git worktree remove</code>.</p>'
+    print -r -- '<div class="scroll"><table><thead><tr><th>Folder</th><th class="num">Worktrees</th><th class="num">Folder changed</th></tr></thead><tbody>'
+    print -rl -- "${wt_rows[@]}"
+    print -r -- '</tbody></table></div>'
+  fi
+
+  print -r -- '<div class="foot">Generated locally by mclmm scan. Nothing was deleted and no data left this Mac. The report lists project folder names, so check it before sharing.</div>'
+  print -r -- '</div><script>'
+  report_js
+  print -r -- '</script></body></html>'
+}
+
+write_report() {
+  (( REPORT && ! DRY_RUN )) || return 0
+  local file tmp
+  local -a old
+  file="$REPORT_DIR/scan-$(date +%Y%m%d-%H%M%S).html"
+  tmp="$file.tmp.$$"
+  mkdir -p -m 700 "$REPORT_DIR" 2>/dev/null
+  if ! ( umask 077; render_report > "$tmp" ) 2>/dev/null || ! mv "$tmp" "$file" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null
+    print "${C_YEL}Could not write the HTML report to $REPORT_DIR.${C_RESET}"
+    return 0
+  fi
+  ln -sfn "${file:t}" "$REPORT_DIR/latest.html" 2>/dev/null
+  old=("$REPORT_DIR"/scan-*.html(N.om[$(( REPORT_KEEP + 1 )),-1]))
+  (( ${#old} )) && rm -f "${old[@]}"
+  print "${C_BOLD}Report:${C_RESET} $file"
+  if (( REPORT_OPEN )) && [[ -t 0 && -t 1 ]]; then
+    open "$file" 2>/dev/null
+  fi
+}
+
 cmd_scan() {
-  print "${C_BOLD}Smart scan${C_RESET} ${C_DIM}(read-only)${C_RESET}"
-  local grand=0 kb t r nested
+  print "${C_BOLD}Smart scan${C_RESET}"
+  local grand=0 kb t r nested scan_start=$SECONDS
+  local rpt_tier=clean rpt_section="" rpt_cmd=""
+  local tier_clean=0 tier_review=0 tier_keep=0
   local -a counted
+  local -A counted_kb counted_meta
 
   account() {
-    local p=$1 size=$2
+    local p=$1 size=$2 note=${3:-}
     for r in "${counted[@]}"; do
       if [[ "$p/" == "$r/"* ]]; then
         report_line "${p/#$HOME/~}" "$size" "(within ${r:t})"
         return
       fi
     done
-    counted+=("$p"); report_line "${p/#$HOME/~}" "$size"; (( grand += size ))
+    for r in "${counted[@]}"; do
+      if [[ "$r/" == "$p/"* ]]; then
+        (( grand -= ${counted_kb[$r]} ))
+        counted=("${(@)counted:#${(b)r}}")
+      fi
+    done
+    counted+=("$p"); counted_kb[$p]=$size; counted_meta[$p]="$rpt_tier|$rpt_section|$rpt_cmd|$note"
+    report_line "${p/#$HOME/~}" "$size" "$note"; (( grand += size ))
+  }
+
+  account_build() {
+    local dir=$1 state
+    spin_start "Measuring ${dir/#$HOME/~}…"
+    kb=$(size_kb "$dir")
+    state=$(build_dir_state "$dir" "$(workspace_path "$dir")")
+    spin_stop
+    (( kb > 0 )) || return 0
+    case $state in
+      ORPHAN) rpt_tier=clean ;;
+      ACTIVE) rpt_tier=keep ;;
+      *)      rpt_tier=review ;;
+    esac
+    account "$dir" "$kb" "[$state]"
   }
 
   print "\n${C_CYN}User caches & logs${C_RESET}"
-  for t in $(cache_targets); do
+  rpt_tier=clean; rpt_section="Caches & logs"; rpt_cmd="mclmm cache"
+  for t in ${(f)"$(cache_targets)"}; do
     spin_start "Measuring ${t/#$HOME/~}…"
-    kb=$(size_kb "$t"); spin_stop
+    kb=$(cleanable_kb "$t"); spin_stop
     (( kb > 0 )) || continue
     account "$t" "$kb"
   done
 
   print "\n${C_CYN}Xcode${C_RESET}"
-  for t in ${(f)"$(xcode_targets)"} ${(f)"$(devicesupport_dirs)"} "$HOME/Library/Developer/CoreSimulator/Devices"; do
+  rpt_section="Xcode"; rpt_cmd="mclmm xcode"
+  local -a build_found
+  spin_start "Scanning home for build output…"
+  build_found=(${(f)"$(cached_list "$BUILD_CACHE_FILE" find_project_builds)"})
+  spin_stop
+  for t in "$HOME/Library/Developer/Xcode/DerivedData"/*(ND/) ${(M)build_found:#*/DerivedData}; do
+    account_build "$t"
+  done
+  rpt_tier=clean
+  for t in "$HOME/Library/Developer/CoreSimulator/Caches" "$HOME/Library/Developer/Xcode/Products"; do
     spin_start "Measuring ${t/#$HOME/~}…"
     kb=$(size_kb "$t"); spin_stop
     (( kb > 0 )) || continue
     account "$t" "$kb"
   done
-  local dd_found build_found
-  spin_start "Scanning home for DerivedData…"
-  dd_found=$(cached_list "$DD_CACHE_FILE" find_project_deriveddata)
-  spin_stop
-  for t in ${(f)dd_found}; do
+  rpt_tier=review
+  for t in "$HOME/Library/Developer/Xcode/Archives" ${(f)"$(devicesupport_excess_all)"} "$HOME/Library/Developer/CoreSimulator/Devices"; do
     spin_start "Measuring ${t/#$HOME/~}…"
     kb=$(size_kb "$t"); spin_stop
     (( kb > 0 )) || continue
@@ -593,17 +1027,13 @@ cmd_scan() {
   done
 
   print "\n${C_CYN}Swift package builds${C_RESET} ${C_DIM}(.build)${C_RESET}"
-  spin_start "Scanning home for .build…"
-  build_found=$(cached_list "$BUILD_CACHE_FILE" find_project_build)
-  spin_stop
-  for t in ${(f)build_found}; do
-    spin_start "Measuring ${t/#$HOME/~}…"
-    kb=$(size_kb "$t"); spin_stop
-    (( kb > 0 )) || continue
-    account "$t" "$kb"
+  rpt_section="Swift package builds"
+  for t in ${(M)build_found:#*/.build}; do
+    account_build "$t"
   done
 
   print "\n${C_CYN}JavaScript / React Native${C_RESET} ${C_DIM}(node_modules sized by unshared files only)${C_RESET}"
+  rpt_tier=review; rpt_section="JavaScript"; rpt_cmd="mclmm js"
   local nm_found jsb_found proj
   spin_start "Scanning projects for node_modules…"
   nm_found=$(cached_list "$NM_CACHE_FILE" find_project_node_modules)
@@ -626,19 +1056,50 @@ cmd_scan() {
     account "$t" "$kb"
   done
 
+  print "\n${C_CYN}Temporary files${C_RESET} ${C_DIM}(untouched for ${TMP_IDLE_DAYS}+ days)${C_RESET}"
+  rpt_tier=clean; rpt_section="Temporary files"; rpt_cmd="mclmm tmp"
+  local -a tmp_idle
+  for t in /private/tmp "$(user_tmp_dir)"; do
+    spin_start "Scanning ${t}…"
+    tmp_idle=(${(f)"$(find_idle_tmp "$t")"})
+    kb=$(total_kb_of "${tmp_idle[@]}"); spin_stop
+    (( kb > 0 )) || continue
+    account "${t%/}" "$kb"
+  done
+
   print "\n${C_CYN}Trash${C_RESET}"
+  rpt_section="Trash"; rpt_cmd="mclmm cache"
   spin_start "Measuring ~/.Trash…"
   kb=$(size_kb "$HOME/.Trash"); spin_stop
   account "$HOME/.Trash" "$kb"
 
   if (( DO_SYSTEM )); then
     print "\n${C_CYN}System (sudo)${C_RESET}"
+    rpt_section="System caches"; rpt_cmd="mclmm cache --system"
     kb=$(sudo du -sk /Library/Caches 2>/dev/null | awk '{print $1}')
-    [[ -n $kb ]] && { report_line "/Library/Caches" "$kb"; (( grand += kb )); }
+    [[ -n $kb ]] && account "/Library/Caches" "$kb"
   fi
 
-  print "\n${C_BOLD}Total reclaimable: ${C_GRN}$(human $grand)${C_RESET}"
-  print "${C_DIM}Run 'mclmm clean' to reclaim, or 'mclmm cache' / 'mclmm xcode' selectively.${C_RESET}"
+  local wt_root
+  local -a wt_entries
+  for wt_root in ${(f)"$(agent_worktree_roots)"}; do
+    wt_entries=("$wt_root"/*(N/))
+    (( ${#wt_entries} )) || continue
+    (( nested++ == 0 )) && print "\n${C_CYN}Agent worktrees${C_RESET} ${C_DIM}(not counted, size not measured, never cleaned)${C_RESET}"
+    print "  ${wt_root/#$HOME/~} ${C_DIM}(${#wt_entries} worktrees)${C_RESET}"
+  done
+
+  for t in "${counted[@]}"; do
+    case ${counted_meta[$t]%%|*} in
+      clean)  (( tier_clean += ${counted_kb[$t]} )) ;;
+      review) (( tier_review += ${counted_kb[$t]} )) ;;
+      keep)   (( tier_keep += ${counted_kb[$t]} )) ;;
+    esac
+  done
+
+  print "\n${C_BOLD}Total found: $(human $grand)${C_RESET} — ${C_GRN}clean now $(human $tier_clean)${C_RESET}, review $(human $tier_review), in use $(human $tier_keep)"
+  print "${C_DIM}Run 'mclmm clean' to reclaim, or 'mclmm cache' / 'mclmm xcode' / 'mclmm tmp' / 'mclmm js' selectively.${C_RESET}"
+  write_report
 }
 
 cmd_cache() {
@@ -659,7 +1120,7 @@ cmd_cache() {
     for r in "${handled[@]}"; do [[ $d == $r ]] && { skip=1; break; } done
     (( skip )) || others+=("$d")
   done
-  others+=($(extra_cache_targets))
+  others+=(${(f)"$(extra_cache_targets)"})
 
   local -a it_titles it_sizes it_kind it_ref
   add_item() { it_titles+=("$1"); it_sizes+=("$2"); it_kind+=("$3"); it_ref+=("$4"); }
@@ -703,55 +1164,65 @@ cmd_cache() {
   (( any )) || print "${C_DIM}Nothing selected.${C_RESET}"
 }
 
-select_deriveddata() {
+workspace_path() {
+  [[ -f "$1/info.plist" ]] || return 0
+  /usr/libexec/PlistBuddy -c "Print WorkspacePath" "$1/info.plist" 2>/dev/null
+}
+
+build_dir_state() {
+  local dir=$1 wspath=$2
+  if [[ -n $wspath && $wspath != /Volumes/* && ! -e $wspath ]]; then
+    print ORPHAN
+  elif [[ -n $(find "$dir" -type f -mmin -$(( BUILD_IDLE_DAYS * 1440 )) -print -quit 2>/dev/null) ]]; then
+    print ACTIVE
+  else
+    print idle
+  fi
+}
+
+select_build_dirs() {
   local dd="$HOME/Library/Developer/Xcode/DerivedData"
 
-  local -a paths labels sizes
-  local dir kb wspath label extra_dd
+  local -a paths labels sizes states found
+  local -a PK_PRESEL
+  local dir kb wspath state label
 
-  spin_start "Scanning DerivedData…"
-  if [[ -d $dd ]]; then
-    for dir in "$dd"/*(ND/); do
-      kb=$(size_kb "$dir")
-      (( kb > 0 )) || continue
-      paths+=("$dir"); sizes+=("$kb")
-      if [[ -f "$dir/info.plist" ]]; then
-        wspath=$(/usr/libexec/PlistBuddy -c "Print WorkspacePath" "$dir/info.plist" 2>/dev/null)
-      else
-        wspath=""
-      fi
-      label="${wspath:+${wspath/#$HOME/~}}"
-      [[ -z $label ]] && label="${dir:t}"
-      labels+=("$label")
-    done
-  fi
-
-  extra_dd=$(cached_list "$DD_CACHE_FILE" find_project_deriveddata)
-  for dir in ${(f)extra_dd}; do
+  spin_start "Scanning build output…"
+  local -a listed
+  listed=(${(f)"$(cached_list "$BUILD_CACHE_FILE" find_project_builds)"})
+  found=("$dd"/*(ND/) ${(M)listed:#*/DerivedData} ${(M)listed:#*/.build})
+  for dir in "${found[@]}"; do
     kb=$(size_kb "$dir")
     (( kb > 0 )) || continue
-    paths+=("$dir"); sizes+=("$kb")
-    labels+=("${dir/#$HOME/~}")
+    wspath=$(workspace_path "$dir")
+    state=$(build_dir_state "$dir" "$wspath")
+    label="${wspath:-$dir}"
+    paths+=("$dir"); sizes+=("$kb"); states+=("$state")
+    labels+=("${label/#$HOME/~}  [$state]")
+    [[ $state == ORPHAN ]] && PK_PRESEL+=(1) || PK_PRESEL+=(0)
   done
   spin_stop
 
-  (( ${#paths} == 0 )) && { print "${C_DIM}No DerivedData found.${C_RESET}"; return 0; }
-
-  if ! [[ -t 0 && -t 1 ]] || (( ASSUME_YES )); then
-    for dir in "${paths[@]}"; do remove_path "$dir"; done
-    return 0
-  fi
-
-  PK_LABELS=("${labels[@]}"); PK_SIZES=("${sizes[@]}")
-  pick_multi "DerivedData" || return 0
+  (( ${#paths} == 0 )) && { print "${C_DIM}No build output found.${C_RESET}"; return 0; }
 
   local i n=0 total_kb=0
+  if unattended; then
+    PK_SEL=()
+    for (( i=1; i<=${#paths}; i++ )); do
+      [[ ${states[i]} == ACTIVE ]] && PK_SEL[i]=0 || PK_SEL[i]=1
+    done
+  else
+    PK_LABELS=("${labels[@]}"); PK_SIZES=("${sizes[@]}")
+    pick_multi "Build output — ORPHAN pre-selected, ACTIVE = written in ${BUILD_IDLE_DAYS}d" || return 0
+  fi
+
   for (( i=1; i<=${#paths}; i++ )); do
     (( PK_SEL[i] )) && { (( n++ )); (( total_kb += sizes[i] )); }
   done
 
-  if (( n == 0 )); then print "${C_DIM}Nothing selected.${C_RESET}"; return 0; fi
+  if (( n == 0 )); then print "${C_DIM}No build output to remove.${C_RESET}"; return 0; fi
 
+  quit_xcode
   print "${C_BOLD}Removing ${n} item(s) — $(human $total_kb)${C_RESET}"
   for (( i=1; i<=${#paths}; i++ )); do
     (( PK_SEL[i] )) && remove_path "${paths[i]}"
@@ -966,6 +1437,7 @@ select_unity_projects() {
 
 cmd_android() {
   print "${C_BOLD}Android & Unity cleanup${C_RESET}"
+  build_guard "Android cleanup" || return 0
   select_unity_projects
   print ""
 
@@ -1036,20 +1508,12 @@ cmd_android() {
 cmd_xcode() {
   command -v xcrun >/dev/null 2>&1 || { print "${C_RED}Xcode tools not found.${C_RESET}"; return 1; }
 
-  if pgrep -x Xcode >/dev/null 2>&1; then
-    print "${C_YEL}Xcode is running — quitting before cleanup.${C_RESET}"
-    (( DRY_RUN )) || osascript -e 'tell application "Xcode" to quit' 2>/dev/null
-    (( DRY_RUN )) || sleep 2
-  fi
+  build_guard "Xcode cleanup" || return 0
 
-  select_deriveddata
+  select_build_dirs
 
-  local -a build_dirs
-  spin_start "Scanning home for Swift package builds (.build)…"
-  build_dirs=(${(f)"$(cached_list "$BUILD_CACHE_FILE" find_project_build)"})
-  spin_stop
-  local others=("$HOME/Library/Developer/Xcode/Archives"
-                 "$HOME/Library/Developer/CoreSimulator/Caches"
+  local archives=("$HOME/Library/Developer/Xcode/Archives")
+  local others=("$HOME/Library/Developer/CoreSimulator/Caches"
                  "$HOME/Library/Developer/Xcode/Products")
   local -a ds_dirs; ds_dirs=(${(f)"$(devicesupport_dirs)"})
   local sim_devices="$HOME/Library/Developer/CoreSimulator/Devices"
@@ -1088,12 +1552,13 @@ cmd_xcode() {
 
   local sz
   spin_start "Measuring Xcode caches…"
-  if (( ${#build_dirs} )); then
-    sz=$(reclaimable_kb "${build_dirs[@]}")
-    (( sz > 0 )) && add_item "Swift package .build (${#build_dirs}) — rebuilds on next build" "$sz" removelist build_dirs
+  sz=$(group_size archives); (( sz > 0 )) && add_item "Archives — shipped builds & dSYMs; cannot be rebuilt" "$sz" emptylist archives
+  sz=$(group_size others); (( sz > 0 )) && add_item "Products & sim caches" "$sz" emptylist others
+  local -a ds_excess; ds_excess=(${(f)"$(devicesupport_excess_all)"})
+  if (( ${#ds_excess} )); then
+    sz=$(reclaimable_kb "${ds_excess[@]}")
+    add_item "Trim DeviceSupport — keep 2 newest per platform" "$sz" trimds ds_dirs
   fi
-  sz=$(group_size others); (( sz > 0 )) && add_item "Archives, Products & sim caches" "$sz" emptylist others
-  add_item "Trim DeviceSupport — keep 2 newest per platform" 0 trimds ds_dirs
   runtime_ids=(${(f)"$(unused_runtime_ids)"})
   if (( ${#runtime_ids} )); then
     local rt_json rt_id rt_kb=0
@@ -1115,6 +1580,11 @@ cmd_xcode() {
   local gi
   for (( gi=1; gi<=${#it_titles}; gi++ )); do
     (( MENU_PICK[gi] )) || continue
+    if unattended && [[ ${it_kind[gi]} == simerase || ${it_ref[gi]} == archives ]]; then
+      print "${C_DIM}Skipped when unattended: ${it_titles[gi]%% —*}${C_RESET}"
+      continue
+    fi
+    quit_xcode
     print "${C_BOLD}→ ${it_titles[gi]%% —*}${C_RESET}"
     do_item $gi
   done
@@ -1489,7 +1959,7 @@ schedule_remove() {
 }
 
 schedule_form() {
-  local -a tasks=(clean cache xcode)
+  local -a tasks=(clean cache xcode tmp)
   local -a freqs=(weekly daily)
   local -a days=(Sun Mon Tue Wed Thu Fri Sat)
   local task_idx=1 freq_idx=1 day_idx=1 hour=3
@@ -1613,7 +2083,7 @@ cmd_schedule() {
         day_name=$_SCHED_DAY_NAME
         hour=$_SCHED_HOUR
       else
-        task=$(schedule_pick "Task" clean cache xcode) || return 1
+        task=$(schedule_pick "Task" clean cache xcode tmp) || return 1
         freq=$(schedule_pick "Frequency" weekly daily) || return 1
         if [[ $freq == weekly ]]; then
           day_name=$(schedule_pick "Day of week" Sun Mon Tue Wed Thu Fri Sat) || return 1
@@ -1666,9 +2136,10 @@ usage() {
   print "${C_BOLD}mclmm${C_RESET} v$VERSION — lightweight macOS cleaner"
   print ""
   print "  mclmm storage              Disk usage + biggest folders in home"
-  print "  mclmm scan                 Reclaimable space per category (read-only)"
+  print "  mclmm scan                 Reclaimable space per category; writes and opens an HTML report"
   print "  mclmm xcode                Clean DerivedData, .build, Archives, DeviceSupport, sims"
   print "  mclmm cache                Clean caches, logs, pkg-manager caches, brew, Trash"
+  print "  mclmm tmp                  Clean temp files untouched for ${TMP_IDLE_DAYS}+ days (/private/tmp, \$TMPDIR)"
   print "  mclmm js                   Pick node_modules per project; JS build output & caches"
   print "  mclmm android              Pick Unity projects; Gradle output, .apk/.aab, caches, AVDs"
   print "  mclmm clean               cache + xcode"
@@ -1680,7 +2151,7 @@ usage() {
   print "                             Install a launchd job to run a cleanup periodically"
   print ""
   print "  Each subcommand is also callable prefixed: ${C_DIM}mclmm-clean, mclmm-scan, …${C_RESET}"
-  print "  Flags: --dry-run  -y/--yes  --trash  --system  --no-cache  -h/--help"
+  print "  Flags: --dry-run  -y/--yes  --trash  --system  --no-cache  --no-report  --no-open  -h/--help"
   print "  ${C_DIM}scan results (sizes + home scan) are cached ${CACHE_TTL}s; clean/xcode reuse them.${C_RESET}"
   print "  ${C_DIM}node_modules is never bulk-deleted: 'js' requires interactive per-directory picking,${C_RESET}"
   print "  ${C_DIM}is excluded from 'clean', and marks projects touched within ${JS_ACTIVE_DAYS}d as ACTIVE.${C_RESET}"
@@ -1697,6 +2168,8 @@ main() {
       --trash)   USE_TRASH=1 ;;
       --system)  DO_SYSTEM=1 ;;
       --no-cache) USE_CACHE=0 ;;
+      --no-report) REPORT=0 ;;
+      --no-open) REPORT_OPEN=0 ;;
       -h|--help) usage; return 0 ;;
       -v|--version) print "mclmm v$VERSION"; return 0 ;;
       *) args+=("$1") ;;
@@ -1711,6 +2184,7 @@ main() {
     scan)      cmd_scan ;;
     xcode)     cmd_xcode ;;
     cache)     cmd_cache ;;
+    tmp)       cmd_tmp ;;
     js)        cmd_js ;;
     android)   cmd_android ;;
     clean)    cmd_clean ;;
