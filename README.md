@@ -119,6 +119,7 @@ Globs are zsh-expanded at scan/clean time. `mclmm scan`, `mclmm cache`, and `mcl
 |---|---|
 | `--dry-run` | Show what would be removed, delete nothing |
 | `-y`, `--yes` | Skip confirmation prompts |
+| `-a`, `--all` | Open every picker with all items checked, like pressing `a` in each one. `node_modules` stays unchecked |
 | `--trash` | Move to `~/.Trash` instead of permanent delete |
 | `--system` | Also touch `/Library/Caches` (prompts for sudo) |
 | `--no-report` | `scan`: do not write the HTML report |

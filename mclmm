@@ -27,6 +27,7 @@ VERSION="1.4.0"
 
 DRY_RUN=0
 ASSUME_YES=0
+SELECT_ALL=0
 USE_TRASH=0
 DO_SYSTEM=0
 USE_CACHE=1
@@ -544,7 +545,7 @@ pick_multi() {
   (( n_items )) || return 1
   local i cursor=1 top=1 cols rows view label_width
 
-  for (( i=1; i<=n_items; i++ )); do PK_SEL[i]=${PK_PRESEL[i]:-0}; done
+  for (( i=1; i<=n_items; i++ )); do PK_SEL[i]=$(( SELECT_ALL ? 1 : ${PK_PRESEL[i]:-0} )); done
 
   local saved_stty
   saved_stty=$(stty -g 2>/dev/null)
@@ -1230,6 +1231,7 @@ select_build_dirs() {
 }
 
 select_node_modules() {
+  local SELECT_ALL=0
   local -a paths labels sizes
   local dir proj kb now m g days tag found
 
@@ -2151,7 +2153,7 @@ usage() {
   print "                             Install a launchd job to run a cleanup periodically"
   print ""
   print "  Each subcommand is also callable prefixed: ${C_DIM}mclmm-clean, mclmm-scan, …${C_RESET}"
-  print "  Flags: --dry-run  -y/--yes  --trash  --system  --no-cache  --no-report  --no-open  -h/--help"
+  print "  Flags: --dry-run  -y/--yes  -a/--all  --trash  --system  --no-cache  --no-report  --no-open  -h/--help"
   print "  ${C_DIM}scan results (sizes + home scan) are cached ${CACHE_TTL}s; clean/xcode reuse them.${C_RESET}"
   print "  ${C_DIM}node_modules is never bulk-deleted: 'js' requires interactive per-directory picking,${C_RESET}"
   print "  ${C_DIM}is excluded from 'clean', and marks projects touched within ${JS_ACTIVE_DAYS}d as ACTIVE.${C_RESET}"
@@ -2165,6 +2167,7 @@ main() {
     case $1 in
       --dry-run) DRY_RUN=1 ;;
       -y|--yes)  ASSUME_YES=1 ;;
+      -a|--all)  SELECT_ALL=1 ;;
       --trash)   USE_TRASH=1 ;;
       --system)  DO_SYSTEM=1 ;;
       --no-cache) USE_CACHE=0 ;;
