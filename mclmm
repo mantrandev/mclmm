@@ -414,6 +414,55 @@ trim_devicesupport() {
   done
 }
 
+editor_cache_targets() {
+  local code="$HOME/Library/Application Support/Code"
+  print -l \
+    "$code/Cache" \
+    "$code/CachedData" \
+    "$code/CachedExtensionVSIXs" \
+    "$HOME/.local/share/code-server/CachedExtensionVSIXs"
+}
+
+nvm_unused_versions() {
+  local nvm=${NVM_DIR:-$HOME/.nvm}
+  local dir="$nvm/versions/node"
+  [[ -d $dir ]] || return 0
+  local -a vers keep
+  vers=("$dir"/v*(N/:t))
+  (( ${#vers} > 1 )) || return 0
+  vers=(${(On)vers})
+
+  local cur def i v
+  local -a ms
+  cur=$(command node -v 2>/dev/null)
+  [[ $cur == v<->.<->.<-> ]] && keep+=("$cur")
+
+  [[ -f "$nvm/alias/default" ]] && def=$(<"$nvm/alias/default")
+  for (( i=0; i<5; i++ )); do
+    [[ -n $def && -f "$nvm/alias/$def" ]] || break
+    def=$(<"$nvm/alias/$def")
+  done
+  def=${def#v}
+  if [[ -n $def ]]; then
+    if [[ $def == <->.<->.<-> ]]; then
+      keep+=("v$def")
+    elif [[ $def == <-> || $def == <->.<-> ]]; then
+      ms=(${(M)vers:#v$def.*})
+      (( ${#ms} )) && keep+=("${ms[1]}")
+    elif [[ $def == node || $def == stable ]]; then
+      keep+=("${vers[1]}")
+    else
+      return 0
+    fi
+  fi
+  ms=(${vers:*keep})
+  (( ${#ms} )) || return 0
+
+  for v in "${vers[@]}"; do
+    (( ${keep[(Ie)$v]} )) || print -- "$dir/$v"
+  done
+}
+
 extra_cache_targets() {
   [[ -f $CONFIG_PATHS_FILE ]] || return 0
   local line expanded entry
@@ -532,6 +581,7 @@ cache_targets() {
     "$HOME/Library/Caches/Homebrew"
   )
   all+=(${(f)"$(js_cache_targets)"})
+  all+=(${(f)"$(editor_cache_targets)"})
   all+=(${(f)"$(extra_cache_targets)"})
   print -l ${(u)all}
 }
@@ -1106,13 +1156,14 @@ cmd_scan() {
 cmd_cache() {
   local C="$HOME/Library/Caches"
 
-  local -a browsers pkgs logs others
+  local -a browsers pkgs logs editors others
   browsers=("$C/Google" "$C/BraveSoftware" "$C/Comet" "$C/Firefox"
             "$C/com.apple.Safari" "$C/com.microsoft.edgemac" "$C/company.thebrowser.Browser")
   pkgs=("$HOME/.npm/_cacache" "$C/Yarn" "$C/bun" "$C/pip" "$C/CocoaPods" "$HOME/.cache"
         "$HOME/.npm/_npx" "$C/pnpm" "$HOME/.bun/install/cache"
         "$HOME/Library/pnpm/store" "$HOME/.yarn/berry/cache" "$HOME/.expo")
   logs=("$HOME/Library/Logs" "$HOME/Library/Application Support/CrashReporter")
+  editors=(${(f)"$(editor_cache_targets)"})
 
   local d skip r handled
   handled=("${browsers[@]}" "${pkgs[@]}" "${PROTECTED_PATHS[@]}")
@@ -1146,6 +1197,7 @@ cmd_cache() {
   sz=$(group_size browsers); (( sz > 0 )) && add_item "Browser caches — web assets; keeps history & logins" "$sz" group browsers
   sz=$(group_size pkgs);     (( sz > 0 )) && add_item "Package-manager caches — npm/npx/pnpm/yarn/bun/pip/expo; refetched on install" "$sz" group pkgs
   sz=$(group_size logs);     (( sz > 0 )) && add_item "App & system logs — diagnostics & crash reports" "$sz" group logs
+  sz=$(group_size editors);  (( sz > 0 )) && add_item "VS Code / code-server caches — rebuilt on launch; keeps extensions & settings" "$sz" group editors
   sz=$(group_size others);   (( sz > 0 )) && add_item "Other app caches — remaining ~/Library/Caches" "$sz" group others
   command -v brew >/dev/null 2>&1 && add_item "brew cleanup — old downloads & versions" 0 brew ""
   local trash_kb; trash_kb=$(size_kb "$HOME/.Trash")
@@ -1296,6 +1348,9 @@ cmd_js() {
   for t in ${(f)"$(js_cache_targets)"}; do
     [[ -e $t ]] && jscaches+=("$t")
   done
+  local -a nvmold nvmcache
+  nvmold=(${(f)"$(nvm_unused_versions)"})
+  [[ -d "${NVM_DIR:-$HOME/.nvm}/.cache" ]] && nvmcache=("${NVM_DIR:-$HOME/.nvm}/.cache")
 
   local -a it_titles it_sizes it_kind it_ref
   add_item() { it_titles+=("$1"); it_sizes+=("$2"); it_kind+=("$3"); it_ref+=("$4"); }
@@ -1321,9 +1376,17 @@ cmd_js() {
     sz=$(group_size jscaches)
     (( sz > 0 )) && add_item "JS toolchain caches — npx/pnpm/bun/yarn/expo; refetched" "$sz" emptylist jscaches
   fi
+  if (( ${#nvmold} )); then
+    sz=$(group_size nvmold)
+    (( sz > 0 )) && add_item "Old Node versions (${(j:, :)${(@)nvmold:t}}) — keeps current & nvm default; nvm install to restore" "$sz" removelist nvmold
+  fi
+  if (( ${#nvmcache} )); then
+    sz=$(group_size nvmcache)
+    (( sz > 0 )) && add_item "nvm download cache — refetched on nvm install" "$sz" emptylist nvmcache
+  fi
   spin_stop
 
-  (( ${#it_titles} )) || { print "${C_DIM}No JS build output or toolchain caches found.${C_RESET}"; return 0; }
+  (( ${#it_titles} )) || { print "${C_DIM}No JS build output, toolchain caches or old Node versions found.${C_RESET}"; return 0; }
 
   MENU_TITLES=("${it_titles[@]}"); MENU_SIZES=("${it_sizes[@]}")
   menu_run "JS build output & caches" || return 0
@@ -2140,9 +2203,9 @@ usage() {
   print "  mclmm storage              Disk usage + biggest folders in home"
   print "  mclmm scan                 Reclaimable space per category; writes and opens an HTML report"
   print "  mclmm xcode                Clean DerivedData, .build, Archives, DeviceSupport, sims"
-  print "  mclmm cache                Clean caches, logs, pkg-manager caches, brew, Trash"
+  print "  mclmm cache                Clean caches, logs, pkg-manager caches, VS Code caches, brew, Trash"
   print "  mclmm tmp                  Clean temp files untouched for ${TMP_IDLE_DAYS}+ days (/private/tmp, \$TMPDIR)"
-  print "  mclmm js                   Pick node_modules per project; JS build output & caches"
+  print "  mclmm js                   Pick node_modules per project; JS build output, caches, old nvm Node"
   print "  mclmm android              Pick Unity projects; Gradle output, .apk/.aab, caches, AVDs"
   print "  mclmm clean               cache + xcode"
   print "  mclmm app-list             List installed apps with size"
