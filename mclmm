@@ -28,6 +28,10 @@ VERSION="1.6.0"
 DRY_RUN=0
 ASSUME_YES=0
 SELECT_ALL=0
+PREVIEW=0
+PREVIEWED=0
+PREVIEW_N=0
+PREVIEW_KB=0
 USE_TRASH=0
 DO_SYSTEM=0
 USE_CACHE=1
@@ -595,7 +599,21 @@ pick_multi() {
   (( n_items )) || return 1
   local i cursor=1 top=1 cols rows view label_width
 
-  for (( i=1; i<=n_items; i++ )); do PK_SEL[i]=$(( SELECT_ALL ? 1 : ${PK_PRESEL[i]:-0} )); done
+  if (( PREVIEW )); then
+    print "${C_BOLD}${C_CYN}${title}${C_RESET}"
+    for (( i=1; i<=n_items; i++ )); do
+      local psz=${PK_SIZES[i]:-0}
+      printf '  %-70s %10s\n' "${PK_LABELS[i]%% —*}" "$( (( psz > 0 )) && human $psz )"
+      (( PREVIEW_N++ )); (( PREVIEW_KB += psz ))
+    done
+    return 1
+  fi
+  if (( SELECT_ALL )); then
+    for (( i=1; i<=n_items; i++ )); do PK_SEL[i]=1; done
+    return 0
+  fi
+
+  for (( i=1; i<=n_items; i++ )); do PK_SEL[i]=${PK_PRESEL[i]:-0}; done
 
   local saved_stty
   saved_stty=$(stty -g 2>/dev/null)
@@ -720,7 +738,7 @@ build_guard() {
   running=$(active_builds)
   [[ -n $running ]] || return 0
   print "${C_YEL}Build running (${running}) — $1 skipped. Re-run when it finishes.${C_RESET}"
-  (( DRY_RUN ))
+  (( DRY_RUN && ! PREVIEW ))
 }
 
 quit_xcode() {
@@ -1283,7 +1301,10 @@ select_build_dirs() {
 }
 
 select_node_modules() {
-  local SELECT_ALL=0
+  if (( SELECT_ALL )); then
+    (( PREVIEWED )) || print "${C_DIM}node_modules skipped with -a — run 'mclmm js' without -a to pick.${C_RESET}"
+    return 0
+  fi
   local -a paths labels sizes
   local dir proj kb now m g days tag found
 
@@ -2245,6 +2266,21 @@ main() {
 
   local cmd=${args[1]:-}
   cache_prep
+  if (( SELECT_ALL && ! DRY_RUN )) && [[ $cmd == (xcode|cache|tmp|js|android|clean) ]] && ! unattended; then
+    PREVIEW=1; DRY_RUN=1
+    run_cmd "$cmd"
+    PREVIEW=0; DRY_RUN=0; PREVIEWED=1
+    print ""
+    if (( PREVIEW_N == 0 )); then print "${C_DIM}Nothing to clean.${C_RESET}"; return 0; fi
+    confirm "Remove all ${PREVIEW_N} item(s) above — $(human $PREVIEW_KB)?" || { print "${C_DIM}Cancelled.${C_RESET}"; return 0; }
+    print ""
+  fi
+  run_cmd "${args[@]}"
+}
+
+run_cmd() {
+  local cmd=$1
+  local -a args; args=("$@")
   case $cmd in
     storage)   cmd_storage ;;
     scan)      cmd_scan ;;
